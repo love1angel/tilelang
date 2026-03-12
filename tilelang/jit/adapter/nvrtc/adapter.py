@@ -44,6 +44,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
 
         self.params = params
         self.result_idx = self._legalize_result_idx(result_idx)
+        self._result_idx_set = frozenset(self.result_idx)
         self.device_kernel_source = device_kernel_source
 
         if isinstance(func_or_mod, tir.PrimFunc):
@@ -112,6 +113,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         adapter = cls.__new__(cls)
         adapter.params = params
         adapter.result_idx = adapter._legalize_result_idx(result_idx)
+        adapter._result_idx_set = frozenset(adapter.result_idx)
         adapter.host_kernel_source = host_kernel_source
         adapter.device_kernel_source = device_kernel_source
 
@@ -231,10 +233,11 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
             )
         ins_idx = 0
         args = []
+        result_idx_set = self._result_idx_set
 
         # tensor pointers
         for i in range(len(self.params)):
-            if i in self.result_idx:
+            if i in result_idx_set:
                 dtype = self.param_dtypes[i]
                 shape = []
                 # Now working with native Python list, no FFI calls needed

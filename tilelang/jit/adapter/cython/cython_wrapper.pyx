@@ -8,10 +8,23 @@ from libc.stdlib cimport malloc, free
 from tvm import tir
 from tilelang.utils.tensor import map_torch_type
 
+# Module-level constant: dtype -> ctypes type mapping
+cdef dict _DTYPE_TO_CTYPE = {
+    torch.float16: ctypes.c_float,
+    torch.float32: ctypes.c_float,
+    torch.float64: ctypes.c_double,
+    torch.int8: ctypes.c_int8,
+    torch.int16: ctypes.c_int16,
+    torch.int32: ctypes.c_int32,
+    torch.int64: ctypes.c_int64,
+    torch.bool: ctypes.c_bool,
+}
+
 cdef class CythonKernelWrapper:
     # Class attributes to store kernel configuration and library reference
     cdef:
         object dynamic_symbolic_map    # Maps dynamic dimensions to their corresponding tensor indices
+        dict dynamic_symbolic_str_map  # Pre-built {str(var): entry} for O(1) lookup
         object buffer_device_map       # Maps buffer variables to their corresponding devices
         object buffer_dtype_map        # Maps buffer variables to their corresponding dtypes
         object static_shape_map        # Maps buffer variables to their corresponding static shapes
@@ -19,17 +32,23 @@ cdef class CythonKernelWrapper:
         object static_contiguous_list  # A list contains contiguous buffers
         object ptr_map                 # Maps pointer arguments to their corresponding buffer indices
         list result_idx                # Indices of output tensors in the params list
+        set result_idx_set             # frozenset for O(1) membership test
         list params                    # List of parameter specifications (includes both inputs and outputs)
         object lib                     # Reference to the compiled library containing the kernel
         # Add new cache attributes
         list param_dtypes              # Cache for parameter dtypes
         list param_shapes              # Cache for parameter shapes as native Python lists
+        dict output_shape_recipes      # Pre-computed shape recipes for output params
+        dict output_dtypes             # Pre-computed dtypes for output params
+        int num_params                 # Cached len(params)
         object get_current_device
 
     def __cinit__(self, result_idx, params, lib):
         # Initialize wrapper with kernel configuration
         self.result_idx = result_idx
+        self.result_idx_set = set(result_idx)
         self.params = params
+        self.num_params = len(params)
         self.lib = lib
         # Convert TVM types to native Python types during initialization
         # Convert tvm.DataType to torch.dtype for tensor creation
@@ -50,7 +69,29 @@ cdef class CythonKernelWrapper:
 
     def set_dynamic_symbolic_map(self, dynamic_symbolic_map):
         self.dynamic_symbolic_map = dynamic_symbolic_map
+        # Pre-build string-keyed dict for O(1) lookup in hot path
+        self.dynamic_symbolic_str_map = {str(k): v for k, v in dynamic_symbolic_map.items()}
+        # Pre-compute shape recipes for output params
+        self._build_output_shape_recipes()
         return self
+
+    cdef void _build_output_shape_recipes(self):
+        """Pre-compute shape recipes to avoid per-call isinstance/str overhead."""
+        self.output_shape_recipes = {}
+        self.output_dtypes = {}
+        for i in self.result_idx:
+            recipe = []
+            for s in self.param_shapes[i]:
+                if isinstance(s, tir.Var):
+                    entry = self.dynamic_symbolic_str_map.get(str(s))
+                    if entry is not None:
+                        recipe.append(entry)  # tuple (ref_id, tensor_idx, shape_idx)
+                    else:
+                        recipe.append(s)  # fallback
+                else:
+                    recipe.append(s)  # int
+            self.output_shape_recipes[i] = recipe
+            self.output_dtypes[i] = self.param_dtypes[i]
 
     def set_buffer_dtype_map(self, buffer_dtype_map):
         self.buffer_dtype_map = buffer_dtype_map
@@ -164,15 +205,14 @@ cdef class CythonKernelWrapper:
 
     cpdef forward(self, list inputs, int64_t stream = -1, bint skip_tensor_validation = False):
         # Validate input dimensions and prepare for kernel execution
-        cdef int total_params = len(self.params)
+        cdef int total_params = self.num_params
         cdef int total_inputs = len(inputs)
         cdef int total_result_idx = len(self.result_idx)
-        cdef int total_dynamic_symbolics = len(self.dynamic_symbolic_map)
 
         # Ensure the number of inputs matches expected parameter count
         if total_params != total_inputs + total_result_idx:
             raise ValueError(
-                f"Expected {len(self.params)} inputs, got {len(inputs) + len(self.result_idx)} with {len(inputs)} inputs and {len(self.result_idx)} outputs"
+                f"Expected {total_params} inputs, got {total_inputs + total_result_idx} with {total_inputs} inputs and {total_result_idx} outputs"
             )
 
         # Use current CUDA stream if none specified
@@ -189,20 +229,16 @@ cdef class CythonKernelWrapper:
         cdef list tensor_list = []
         device = None
 
-        # Prepare input and output tensors
-        for i in range(len(self.params)):
-            if i in self.result_idx:
-                dtype = self.param_dtypes[i]
+        # Prepare input and output tensors using pre-computed recipes
+        for i in range(total_params):
+            if i in self.result_idx_set:
                 shape = []
-                # Now working with native Python list, no FFI calls needed
-                for s in self.param_shapes[i]:
-                    if isinstance(s, tir.Var):
-                        for key in self.dynamic_symbolic_map:
-                            if(str(s) == str(key)):
-                                ref_id, ref_tensor_idx, ref_shape_idx = self.dynamic_symbolic_map[key]
-                                shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
-                    else:  # Already converted to Python int during initialization
-                        shape.append(s)
+                for entry in self.output_shape_recipes[i]:
+                    if isinstance(entry, tuple):
+                        ref_id, ref_tensor_idx, ref_shape_idx = entry
+                        shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
+                    else:
+                        shape.append(entry)
 
                 if device is None:
                     device = self._infer_output_device(inputs)
@@ -213,33 +249,13 @@ cdef class CythonKernelWrapper:
                         f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
                         f"Expected shape: {shape}"
                     )
-                tensor = torch.empty(*shape, dtype=dtype, device=device)
+                tensor = torch.empty(*shape, dtype=self.output_dtypes[i], device=device)
             else:
                 tensor = inputs[ins_idx]
                 ins_idx += 1
-            # TODO(chenggang): remove this check or rewrite by ourselves?
-            '''
-            if isinstance(tensor, torch.Tensor) and tensor._base is not None and not tensor.is_contiguous():
-                base_tensor = tensor._base.as_strided(tensor._base.shape, tensor.stride())
-                if torch._debug_has_internal_overlap(base_tensor):
-                    raise ValueError(f"Cannot use an overlapping tensor"
-                                     f"(shape={tensor.shape}, strides={tensor.stride()}, "
-                                     f"overlap={torch._debug_has_internal_overlap(base_tensor)}) as the kernel input")
-            '''
             tensor_list.append(tensor)
 
         # Convert tensor pointers to C void pointers for kernel call
-        cdef dict dtype_to_ctype = {
-            torch.float16: ctypes.c_float,
-            torch.float32: ctypes.c_float,
-            torch.float64: ctypes.c_double,
-            torch.int8: ctypes.c_int8,
-            torch.int16: ctypes.c_int16,
-            torch.int32: ctypes.c_int32,
-            torch.int64: ctypes.c_int64,
-            torch.bool: ctypes.c_bool,
-        }
-
         call_args = []
         for i, tensor in enumerate(tensor_list):
             if isinstance(tensor, torch.Tensor):
@@ -249,9 +265,9 @@ cdef class CythonKernelWrapper:
                     call_args.append(ctypes.c_void_p(tensor))
                 else:
                     dtype = self.param_dtypes[i]
-                    if dtype not in dtype_to_ctype:
+                    if dtype not in _DTYPE_TO_CTYPE:
                         raise ValueError(f"Unsupported tensor dtype: {dtype}")
-                    call_args.append(dtype_to_ctype[dtype](tensor))
+                    call_args.append(_DTYPE_TO_CTYPE[dtype](tensor))
             elif tensor is None:
                 call_args.append(ctypes.c_void_p(0))
             else:

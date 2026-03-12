@@ -176,25 +176,35 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         dynamic_symbolic_map = self._process_dynamic_symbolic()
         executable = self.executable
 
-        # Prepare helpers for friendly dtype error messages
-        prim_func = self.prim_func
-        buffer_map = prim_func.buffer_map
-        params = prim_func.params
-        # Expected dtype string per parameter index (for buffers only)
-        expected_dtype_strs: list[str | None] = []
-        # Track whether each param is a buffer (has dtype) vs scalar
-        is_buffer_param: list[bool] = []
-        for p in params:
-            if p in buffer_map:
-                expected_dtype_strs.append(str(buffer_map[p].dtype))
-                is_buffer_param.append(True)
-            else:
-                expected_dtype_strs.append(None)
-                is_buffer_param.append(False)
+        # Pre-build string-keyed dict for O(1) dynamic shape lookup
+        # instead of O(n*m) str(s)==str(key) comparison per call
+        dynamic_symbolic_str_map = {str(k): v for k, v in dynamic_symbolic_map.items()}
+
+        # Pre-compute shape recipes for output params to avoid per-call isinstance checks
+        result_idx_set = frozenset(self.result_idx)
+        # Each recipe entry is either an int (static) or a tuple (ref_id, tensor_idx, shape_idx)
+        output_shape_recipes: dict[int, list] = {}
+        output_dtypes: dict[int, Any] = {}
+        for i in self.result_idx:
+            recipe = []
+            for s in param_shapes[i]:
+                if isinstance(s, tir.Var):
+                    entry = dynamic_symbolic_str_map.get(str(s))
+                    if entry is not None:
+                        recipe.append(entry)
+                    else:
+                        recipe.append(s)  # fallback
+                else:
+                    recipe.append(s)
+            output_shape_recipes[i] = recipe
+            output_dtypes[i] = param_dtypes[i]
+
+        num_params = len(self.params)
+        num_results = len(self.result_idx)
+        expected_inputs = num_params - num_results
 
         def func(*inputs: torch.Tensor | Any):
             # Validate input count strictly
-            expected_inputs = len(self.params) - len(self.result_idx)
             if len(inputs) != expected_inputs:
                 raise ValueError(f"Kernel expected {expected_inputs} inputs, but {len(inputs)} are provided.")
 
@@ -207,24 +217,20 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             tensor_list: list[torch.Tensor] = []
 
             # Prepare input and output tensors
-            for i in range(len(self.params)):
-                if i in self.result_idx:
-                    dtype = param_dtypes[i]
+            for i in range(num_params):
+                if i in result_idx_set:
                     shape = []
-                    # Now working with native Python list, no FFI calls needed
-                    for s in param_shapes[i]:
-                        if isinstance(s, tir.Var):
-                            for key in dynamic_symbolic_map:
-                                if str(s) == str(key):
-                                    ref_id, ref_tensor_idx, ref_shape_idx = dynamic_symbolic_map[key]
-                                    if ref_id == 2:
-                                        shape.append(inputs[ref_tensor_idx])
-                                    elif ref_id == 0:
-                                        shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
-                                    elif ref_id == 1:
-                                        shape.append(tensor_list[ref_tensor_idx].stride()[ref_shape_idx])
-                        else:  # Already converted to Python int during initialization
-                            shape.append(s)
+                    for entry in output_shape_recipes[i]:
+                        if isinstance(entry, tuple):
+                            ref_id, ref_tensor_idx, ref_shape_idx = entry
+                            if ref_id == 2:
+                                shape.append(inputs[ref_tensor_idx])
+                            elif ref_id == 0:
+                                shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
+                            elif ref_id == 1:
+                                shape.append(tensor_list[ref_tensor_idx].stride()[ref_shape_idx])
+                        else:
+                            shape.append(entry)
 
                     if out_device is None:
                         out_device = current_device_functor()
@@ -235,7 +241,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                             f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
                             f"Expected shape: {shape}"
                         )
-                    tensor = torch.empty(*shape, dtype=dtype, device=out_device)
+                    tensor = torch.empty(*shape, dtype=output_dtypes[i], device=out_device)
                 else:
                     tensor = inputs[ins_idx]
                     ins_idx += 1
@@ -244,7 +250,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             executable(*tensor_list)
 
             # Return outputs in the requested form
-            if len(self.result_idx) == 1:
+            if num_results == 1:
                 return tensor_list[self.result_idx[0]]
             return [tensor_list[i] for i in self.result_idx]
 

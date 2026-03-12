@@ -343,15 +343,17 @@ class CythonKernelAdapter(BaseKernelAdapter):
     def _convert_torch_func(self) -> Callable:
         """Returns a PyTorch-compatible function wrapper for the kernel."""
 
-        def lambda_forward(*args, stream: int = -1, skip_tensor_validation: bool = False):
+        def lambda_forward(*args, stream: int = -1, skip_tensor_validation: bool = False, out=None):
             """
             Args:
                 args: List of input tensors
                 stream: CUDA stream ID, default to -1, will use the current stream if not specified
                 skip_tensor_validation: Whether to skip tensor attributes validation which
                 includes shape, dtype, device, etc.
+                out: Pre-allocated output tensor(s). If provided, skips torch.empty() allocation.
+                    Can be a single tensor or a list of tensors matching the number of outputs.
             """
-            return self.cython_wrapper.forward([*args], stream=stream, skip_tensor_validation=skip_tensor_validation)
+            return self.cython_wrapper.forward([*args], stream=stream, skip_tensor_validation=skip_tensor_validation, out=out)
 
         return lambda_forward
 

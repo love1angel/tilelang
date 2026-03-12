@@ -285,7 +285,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         except Exception as e:
             logger.warning(f"Failed to save cubin to cache: {e}", exc_info=True)
 
-    def _wrap_forward_from_prebuild_lib(self, *ins: Any, stream: int | None = None):
+    def _wrap_forward_from_prebuild_lib(self, *ins: Any, stream: int | None = None, out: torch.Tensor | list[torch.Tensor] | None = None):
         """High-level wrapper for kernel execution.
 
         Handles:
@@ -319,31 +319,49 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         if first_tensor is None:
             raise ValueError("Expected at least one torch.Tensor argument to infer CUDA device")
 
+        # Normalize out parameter
+        out_tensors: list[torch.Tensor] | None = None
+        if out is not None:
+            if isinstance(out, torch.Tensor):
+                out_tensors = [out]
+            else:
+                out_tensors = list(out)
+            if len(out_tensors) != len(self.result_idx):
+                raise ValueError(
+                    f"out= expects {len(self.result_idx)} tensor(s), got {len(out_tensors)}"
+                )
+
         args: list[Any] = []
 
         # tensor pointers
+        out_idx = 0
         for i in range(len(self.params)):
             if i in self.result_idx:
-                dtype = self.param_dtypes[i]
-                shape = []
-                # Now working with native Python list, no FFI calls needed
-                for s in self.param_shapes[i]:
-                    if isinstance(s, tir.Var):
-                        ref_id, ref_param_idx, ref_dim_idx = self._lookup_dynamic_symbolic(s)
-                        ref_val = param_values[ref_param_idx]
-                        if not isinstance(ref_val, torch.Tensor):
-                            raise TypeError(f"Dynamic shape/stride var {s} refers to a non-tensor param at index {ref_param_idx}")
-                        if ref_id == 0:
-                            shape.append(ref_val.shape[ref_dim_idx])
-                        elif ref_id == 1:
-                            # Stride vars are not expected in output shapes, but handle defensively.
-                            shape.append(ref_val.stride()[ref_dim_idx])
-                        else:
-                            raise ValueError(f"Unknown dynamic symbol ref id: {ref_id}")
-                    else:  # Already converted to Python int during initialization
-                        shape.append(s)
-                tensor = torch.empty(*shape, dtype=dtype, device=first_tensor.device)
-                param_values[i] = tensor
+                if out_tensors is not None:
+                    tensor = out_tensors[out_idx]
+                    out_idx += 1
+                    param_values[i] = tensor
+                else:
+                    dtype = self.param_dtypes[i]
+                    shape = []
+                    # Now working with native Python list, no FFI calls needed
+                    for s in self.param_shapes[i]:
+                        if isinstance(s, tir.Var):
+                            ref_id, ref_param_idx, ref_dim_idx = self._lookup_dynamic_symbolic(s)
+                            ref_val = param_values[ref_param_idx]
+                            if not isinstance(ref_val, torch.Tensor):
+                                raise TypeError(f"Dynamic shape/stride var {s} refers to a non-tensor param at index {ref_param_idx}")
+                            if ref_id == 0:
+                                shape.append(ref_val.shape[ref_dim_idx])
+                            elif ref_id == 1:
+                                # Stride vars are not expected in output shapes, but handle defensively.
+                                shape.append(ref_val.stride()[ref_dim_idx])
+                            else:
+                                raise ValueError(f"Unknown dynamic symbol ref id: {ref_id}")
+                        else:  # Already converted to Python int during initialization
+                            shape.append(s)
+                    tensor = torch.empty(*shape, dtype=dtype, device=first_tensor.device)
+                    param_values[i] = tensor
             else:
                 tensor = param_values[i]
             args.append(tensor)

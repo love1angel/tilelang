@@ -192,11 +192,23 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 expected_dtype_strs.append(None)
                 is_buffer_param.append(False)
 
-        def func(*inputs: torch.Tensor | Any):
+        def func(*inputs: torch.Tensor | Any, out: torch.Tensor | list[torch.Tensor] | None = None):
             # Validate input count strictly
             expected_inputs = len(self.params) - len(self.result_idx)
             if len(inputs) != expected_inputs:
                 raise ValueError(f"Kernel expected {expected_inputs} inputs, but {len(inputs)} are provided.")
+
+            # Normalize out parameter
+            out_tensors: list[torch.Tensor] | None = None
+            if out is not None:
+                if isinstance(out, torch.Tensor):
+                    out_tensors = [out]
+                else:
+                    out_tensors = list(out)
+                if len(out_tensors) != len(self.result_idx):
+                    raise ValueError(
+                        f"out= expects {len(self.result_idx)} tensor(s), got {len(out_tensors)}"
+                    )
 
             # Resolve the device used for outputs. Prefer the first tensor input's device
             # if available, otherwise use PyTorch's current device.
@@ -207,35 +219,40 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             tensor_list: list[torch.Tensor] = []
 
             # Prepare input and output tensors
+            out_idx = 0
             for i in range(len(self.params)):
                 if i in self.result_idx:
-                    dtype = param_dtypes[i]
-                    shape = []
-                    # Now working with native Python list, no FFI calls needed
-                    for s in param_shapes[i]:
-                        if isinstance(s, tir.Var):
-                            for key in dynamic_symbolic_map:
-                                if str(s) == str(key):
-                                    ref_id, ref_tensor_idx, ref_shape_idx = dynamic_symbolic_map[key]
-                                    if ref_id == 2:
-                                        shape.append(inputs[ref_tensor_idx])
-                                    elif ref_id == 0:
-                                        shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
-                                    elif ref_id == 1:
-                                        shape.append(tensor_list[ref_tensor_idx].stride()[ref_shape_idx])
-                        else:  # Already converted to Python int during initialization
-                            shape.append(s)
+                    if out_tensors is not None:
+                        tensor = out_tensors[out_idx]
+                        out_idx += 1
+                    else:
+                        dtype = param_dtypes[i]
+                        shape = []
+                        # Now working with native Python list, no FFI calls needed
+                        for s in param_shapes[i]:
+                            if isinstance(s, tir.Var):
+                                for key in dynamic_symbolic_map:
+                                    if str(s) == str(key):
+                                        ref_id, ref_tensor_idx, ref_shape_idx = dynamic_symbolic_map[key]
+                                        if ref_id == 2:
+                                            shape.append(inputs[ref_tensor_idx])
+                                        elif ref_id == 0:
+                                            shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
+                                        elif ref_id == 1:
+                                            shape.append(tensor_list[ref_tensor_idx].stride()[ref_shape_idx])
+                            else:  # Already converted to Python int during initialization
+                                shape.append(s)
 
-                    if out_device is None:
-                        out_device = current_device_functor()
+                        if out_device is None:
+                            out_device = current_device_functor()
 
-                    if len(shape) == 0:
-                        param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
-                        raise ValueError(
-                            f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
-                            f"Expected shape: {shape}"
-                        )
-                    tensor = torch.empty(*shape, dtype=dtype, device=out_device)
+                        if len(shape) == 0:
+                            param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
+                            raise ValueError(
+                                f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
+                                f"Expected shape: {shape}"
+                            )
+                        tensor = torch.empty(*shape, dtype=dtype, device=out_device)
                 else:
                     tensor = inputs[ins_idx]
                     ins_idx += 1

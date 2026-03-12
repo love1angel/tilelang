@@ -162,12 +162,24 @@ cdef class CythonKernelWrapper:
                 return tensor.device
         return torch.cuda.current_device()
 
-    cpdef forward(self, list inputs, int64_t stream = -1, bint skip_tensor_validation = False):
+    cpdef forward(self, list inputs, int64_t stream = -1, bint skip_tensor_validation = False, out = None):
         # Validate input dimensions and prepare for kernel execution
         cdef int total_params = len(self.params)
         cdef int total_inputs = len(inputs)
         cdef int total_result_idx = len(self.result_idx)
         cdef int total_dynamic_symbolics = len(self.dynamic_symbolic_map)
+
+        # Normalize out parameter
+        cdef list out_tensors = None
+        if out is not None:
+            if isinstance(out, torch.Tensor):
+                out_tensors = [out]
+            else:
+                out_tensors = list(out)
+            if len(out_tensors) != total_result_idx:
+                raise ValueError(
+                    f"out= expects {total_result_idx} tensor(s), got {len(out_tensors)}"
+                )
 
         # Ensure the number of inputs matches expected parameter count
         if total_params != total_inputs + total_result_idx:
@@ -187,25 +199,30 @@ cdef class CythonKernelWrapper:
 
         cdef int ins_idx = 0
         cdef list tensor_list = []
+        cdef int out_idx = 0
         device = None
 
         # Prepare input and output tensors
         for i in range(len(self.params)):
             if i in self.result_idx:
-                dtype = self.param_dtypes[i]
-                shape = []
-                # Now working with native Python list, no FFI calls needed
-                for s in self.param_shapes[i]:
-                    if isinstance(s, tir.Var):
-                        for key in self.dynamic_symbolic_map:
-                            if(str(s) == str(key)):
-                                ref_id, ref_tensor_idx, ref_shape_idx = self.dynamic_symbolic_map[key]
-                                shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
-                    else:  # Already converted to Python int during initialization
-                        shape.append(s)
+                if out_tensors is not None:
+                    tensor = out_tensors[out_idx]
+                    out_idx += 1
+                else:
+                    dtype = self.param_dtypes[i]
+                    shape = []
+                    # Now working with native Python list, no FFI calls needed
+                    for s in self.param_shapes[i]:
+                        if isinstance(s, tir.Var):
+                            for key in self.dynamic_symbolic_map:
+                                if(str(s) == str(key)):
+                                    ref_id, ref_tensor_idx, ref_shape_idx = self.dynamic_symbolic_map[key]
+                                    shape.append(tensor_list[ref_tensor_idx].shape[ref_shape_idx])
+                        else:  # Already converted to Python int during initialization
+                            shape.append(s)
 
-                if device is None:
-                    device = self._infer_output_device(inputs)
+                    if device is None:
+                        device = self._infer_output_device(inputs)
 
                 if len(shape) == 0:
                     param_name = self.params[i].name if hasattr(self.params[i], 'name') else f'parameter_{i}'

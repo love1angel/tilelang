@@ -209,7 +209,12 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         """Low-level function to call the compiled CUDA kernel."""
         return self.pymodule.call(self.kernels, *args, stream=stream)
 
-    def _wrap_forward_from_prebuild_lib(self, *ins: list[torch.Tensor], stream: int | None = None):
+    def _wrap_forward_from_prebuild_lib(
+        self,
+        *ins: list[torch.Tensor],
+        stream: int | None = None,
+        out: torch.Tensor | list[torch.Tensor] | None = None,
+    ):
         """High-level wrapper for kernel execution.
 
         Handles:
@@ -232,20 +237,37 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         ins_idx = 0
         args = []
 
+        # Normalize out parameter
+        out_tensors: list[torch.Tensor] | None = None
+        if out is not None:
+            if isinstance(out, torch.Tensor):
+                out_tensors = [out]
+            else:
+                out_tensors = list(out)
+            if len(out_tensors) != len(self.result_idx):
+                raise ValueError(
+                    f"out= expects {len(self.result_idx)} tensor(s), got {len(out_tensors)}"
+                )
+
         # tensor pointers
+        out_idx = 0
         for i in range(len(self.params)):
             if i in self.result_idx:
-                dtype = self.param_dtypes[i]
-                shape = []
-                # Now working with native Python list, no FFI calls needed
-                for s in self.param_shapes[i]:
-                    if isinstance(s, tir.Var):
-                        ref_tensor_idx, ref_shape_idx = self._lookup_dynamic_symbolic(s)
-                        shape.append(ins[ref_tensor_idx].shape[ref_shape_idx])
-                    else:  # Already converted to Python int during initialization
-                        shape.append(s)
-                device = ins[0].device if len(ins) > 0 else torch.cuda.current_device()
-                tensor = torch.empty(*shape, dtype=dtype, device=device)
+                if out_tensors is not None:
+                    tensor = out_tensors[out_idx]
+                    out_idx += 1
+                else:
+                    dtype = self.param_dtypes[i]
+                    shape = []
+                    # Now working with native Python list, no FFI calls needed
+                    for s in self.param_shapes[i]:
+                        if isinstance(s, tir.Var):
+                            ref_tensor_idx, ref_shape_idx = self._lookup_dynamic_symbolic(s)
+                            shape.append(ins[ref_tensor_idx].shape[ref_shape_idx])
+                        else:  # Already converted to Python int during initialization
+                            shape.append(s)
+                    device = ins[0].device if len(ins) > 0 else torch.cuda.current_device()
+                    tensor = torch.empty(*shape, dtype=dtype, device=device)
             else:
                 tensor = ins[ins_idx]
                 ins_idx += 1

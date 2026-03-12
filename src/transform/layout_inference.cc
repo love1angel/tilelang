@@ -29,6 +29,7 @@
 #include "common/loop_fusion_utils.h"
 #include "common/union_find.h"
 #include "layout_reducer.h"
+#include "parallel_prim_func_pass.h"
 #include "parallel_loop_layout_validator.h"
 #include "tir/transforms/ir_utils.h"
 
@@ -1304,7 +1305,9 @@ tvm::transform::Pass LayoutInference() {
     ParallelLoopLayoutValidator::Validate(f->body);
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LayoutInference", {});
+  // LayoutInference is the heaviest single pass (1316 lines, BFS-based).
+  // Each PrimFunc's layout inference is independent — safe to parallelize.
+  return CreateParallelPrimFuncPass(pass_func, 0, "tl.LayoutInference", {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

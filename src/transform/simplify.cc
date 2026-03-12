@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "arith/ir_mutator_with_analyzer.h"
+#include "parallel_prim_func_pass.h"
 #include "tir/analysis/control_flow_graph.h"
 #include "tir/analysis/var_use_def_analysis.h"
 
@@ -544,7 +545,9 @@ tvm::transform::Pass Simplify(bool simplify_arguments = true) {
     return StmtSimplifier::Apply(std::move(f), &analyzer, cfg,
                                  simplify_arguments);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.Simplify", {});
+  // Simplify is called 4+ times in the pipeline and is fully thread-safe
+  // (creates local arith::Analyzer per invocation). Parallelize across funcs.
+  return CreateParallelPrimFuncPass(pass_func, 0, "tl.Simplify", {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

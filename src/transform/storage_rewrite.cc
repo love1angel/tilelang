@@ -41,6 +41,7 @@
 
 #include "../op/builtin.h"
 #include "arith/int_operator.h"
+#include "parallel_prim_func_pass.h"
 #include "runtime/thread_storage_scope.h"
 #include "tir/ir/buffer_common.h"
 #include "tir/transforms/ir_utils.h"
@@ -1997,7 +1998,9 @@ Pass StorageRewrite() {
     return PointerValueTypeRewrite(std::move(f), true, false, false, false,
                                    true, true, false, false);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tir.StorageRewrite", {});
+  // StorageRewrite is the largest pass (2023 lines). Each PrimFunc's
+  // storage analysis is independent — safe to parallelize.
+  return CreateParallelPrimFuncPass(pass_func, 0, "tir.StorageRewrite", {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

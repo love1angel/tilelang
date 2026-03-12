@@ -20,6 +20,7 @@
 #include "../op/operator.h"
 #include "../op/utils.h"
 #include "../target/utils.h"
+#include "parallel_prim_func_pass.h"
 #include "ptx_async_copy_injector.h"
 
 #include "arith/ir_mutator_with_analyzer.h"
@@ -1290,7 +1291,8 @@ tvm::transform::Pass LowerTileOp() {
   auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
     return LowerTileOpPass::Substitute(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LowerTileOp", {});
+  // LowerTileOp is the 7th heaviest pass. Parallelize across funcs.
+  return CreateParallelPrimFuncPass(pass_func, 0, "tl.LowerTileOp", {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

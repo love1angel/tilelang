@@ -41,6 +41,7 @@
 #include "../op/utils.h"
 #include "../target/utils.h"
 #include "arith/scalable_expression.h"
+#include "parallel_prim_func_pass.h"
 #include "tir/analysis/check_contains.h"
 #include "tvm/ffi/cast.h"
 
@@ -1151,7 +1152,8 @@ tvm::transform::Pass VectorizeLoop(bool enable_vectorize = true) {
     }
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.VectorizeLoop", {});
+  // VectorizeLoop is purely local per-function — parallelize across funcs.
+  return CreateParallelPrimFuncPass(pass_func, 0, "tl.VectorizeLoop", {});
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
